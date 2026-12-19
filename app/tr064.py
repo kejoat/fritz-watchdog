@@ -67,6 +67,19 @@ UPNP_ERRORS = {
 }
 
 
+class _OneTryDigest(urllib.request.HTTPDigestAuthHandler):
+    """The standard handler repeats a refused login up to 5 times; every refusal counts towards the box's
+    lockout. Here a refusal is final, except an expired nonce (stale=true), which is retried once."""
+
+    def http_error_401(self, req, fp, code, msg, headers):
+        if req.has_header("Authorization"):
+            stale = "stale=true" in headers.get("www-authenticate", "").lower().replace('"', "")
+            if not stale or getattr(req, "_stale_retried", False):
+                return None  # refused: the opener raises HTTPError 401
+            req._stale_retried = True
+        return super().http_error_401(req, fp, code, msg, headers)
+
+
 class Tr064:
     def __init__(self):
         self.user, self.password = fc.credentials(required=False)
@@ -78,7 +91,7 @@ class Tr064:
         if self.password:
             mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
             mgr.add_password(None, self.base, self.user, self.password)
-            handlers.append(urllib.request.HTTPDigestAuthHandler(mgr))
+            handlers.append(_OneTryDigest(mgr))
         self.opener = urllib.request.build_opener(*handlers)
         self._services = None
         self._scpd = {}
@@ -137,6 +150,10 @@ class Tr064:
         args = dict(args or {})
         try:
             spec = self.scpd(svc)["actions"].get(action)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 503):  # refused: do not send the action on top of it
+                raise
+            spec = None
         except Exception:
             spec = None
         if spec is not None:
