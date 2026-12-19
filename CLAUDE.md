@@ -2,6 +2,7 @@
 
 Watchdog that reconnects (optionally reboots) a FRITZ!Box via TR-064 when the internet is down. Overview, settings and
 deployment are in README.md. Code: `app/fritz_watchdog.py` (logic), `app/tr064.py` + `app/fritz_common.py` (TR-064 client),
+`app/watchdog_metrics.py` (optional Prometheus endpoint; must never be able to delay or stop the watchdog loop),
 tests in `tests/` (`python -m unittest discover -s tests -v`).
 
 ## Rules

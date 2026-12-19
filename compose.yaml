@@ -57,6 +57,12 @@ services:
       # LOG_OK_EVERY: "60"
       # LOG_MAX_BYTES: "1000000"
       # LOG_BACKUPS: "5"
+      # --- optional Prometheus metrics (off by default, see README.md) ---
+      # METRICS_PORT: "9788"             # serves http://<container>:9788/metrics
+      # METRICS_BOX: "1"                 # also ask the box every minute: WAN state, traffic, LTE/5G signal
+      # METRICS_BOX_INTERVAL: "60"
+    # Only if Prometheus runs outside this Docker host or network. No login: publish it on a LAN address only.
+    # ports: ["192.168.178.10:9788:9788"]
     healthcheck:
       test: ["CMD", "python", "/app/fritz_watchdog.py", "--health"]
       interval: 60s
