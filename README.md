@@ -9,7 +9,8 @@ attached to the cell and keeps reporting "Connected". The box never recovers on 
 
 - Provider-neutral: the active WAN service (IP or PPP) is detected automatically.
 - Python standard library only, a single process, about 15–25 MB RAM.
-- Runs on the official `python:3.13-alpine` image: no build, no extra packages, read-only, non-root, no capabilities, no open ports.
+- Runs on the official `python:3.13-alpine` image: no build, no extra packages, read-only, non-root, no capabilities, no open ports
+  (unless you turn on the optional [Prometheus metrics](#prometheus-metrics-optional)).
 - No ICMP: the internet checks are TCP connects and one plain HTTP request, so the container needs no `NET_RAW`.
 - Guard rails: several failed rounds before acting, cooldowns, daily limits, quiet windows and a dry-run mode.
 
@@ -220,7 +221,7 @@ All settings are in the [table below](#settings-environment-variables).
 
 ### Updating
 
-Download the three `.py` files again (step 2 of your how-to) and restart the app (TrueNAS: **Stop**/**Start**;
+Download the `.py` files again (step 2 of your how-to; with metrics also `watchdog_metrics.py`) and restart the app (TrueNAS: **Stop**/**Start**;
 Compose: `docker compose restart`). Overwrite the files; don't empty the `app/` folder, or `.env` goes with it.
 
 ### Checking the password without showing it
@@ -271,6 +272,9 @@ Different results mean the password was changed on the way, usually by a `$`. Us
 | `LOG_MAX_BYTES` | `1000000` | Size at which the log file rotates |
 | `LOG_BACKUPS` | `5` | Rotated files to keep (`fritz-watchdog.log.1` … `.5`) |
 | `STATUS_FILE` | `/tmp/fritz-watchdog.status` | Status file for the health check |
+| `METRICS_PORT` | – | TCP port for [Prometheus metrics](#prometheus-metrics-optional); empty or `0` = off |
+| `METRICS_BOX` | `0` | `1` = also query the box for metrics: WAN state, traffic, LTE/5G signal |
+| `METRICS_BOX_INTERVAL` | `60` | Seconds between these queries (min. 60) |
 
 ## Logs and status
 
@@ -285,9 +289,76 @@ writable, it logs `log_file_disabled` and keeps running with stdout only.
 
 Events: `start`, `box_ok`, `online`, `probes_failed`, `outage`, `box_auth_failed`, `box_unreachable`, `waiting`,
 `skipped`, `reconnect`, `connect`, `reboot`, `dry_run`, `action`, `action_failed`, `status_after_reconnect`,
-`reconnect_blocked`, `reboot_blocked`, `no_action`, `recovered`, `config_error`, `log_file_disabled`.
+`reconnect_blocked`, `reboot_blocked`, `no_action`, `recovered`, `config_error`, `log_file_disabled`, `metrics_started`,
+`metrics_disabled`, `metrics_box_ok`, `metrics_box_failed`.
 
 The container health check (`--health`) fails when the status file has not been updated for about three intervals.
+
+## Prometheus metrics (optional)
+
+Off by default, and not needed for the watchdog itself. It is useful if you already run Prometheus, Grafana or something
+similar. To turn it on, put a fourth file next to the other scripts in `app/`, readable for the container user like them:
+
+```sh
+sudo curl -fsSLO https://raw.githubusercontent.com/kejoat/fritz-watchdog/main/app/watchdog_metrics.py
+```
+
+Then set `METRICS_PORT` (e.g. `"9788"`) and restart. The watchdog serves `GET /metrics` in the Prometheus text format, with
+values from memory only: a scrape never causes a request to the box or to a probe target.
+
+The endpoint has no login. Let Prometheus reach it over a shared Docker network, or publish the port on a LAN address;
+never forward it to the internet.
+
+```yaml
+scrape_configs:
+  - job_name: fritz-watchdog
+    scrape_interval: 60s
+    static_configs: [{targets: ["fritz-watchdog:9788"]}]
+```
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `fritz_watchdog_internet_up` | | `1` if the last check was ok (missing until the first check) |
+| `fritz_watchdog_state` | `state` | `1` for the current state: `starting`, `online`, `degraded`, `outage`, `box_auth_failed`, `box_unreachable` |
+| `fritz_watchdog_probe_success`, `…_probe_duration_seconds` | `probe` | Result per probe; the duration only if it succeeded |
+| `fritz_watchdog_fail_streak` | | Failed checks in a row |
+| `fritz_watchdog_last_check_timestamp_seconds`, `…_last_ok_timestamp_seconds` | | An old last check means the loop hangs |
+| `fritz_watchdog_checks_total` | `result` | Checks: `ok`, `failed` |
+| `fritz_watchdog_outages_total` | | Outages (`FAIL_ROUNDS` failed checks in a row) |
+| `fritz_watchdog_actions_total` | `action` | `reconnect`, `connect`, `reboot`, including those only logged with `DRY_RUN=1` |
+| `fritz_watchdog_action_failures_total` | | Actions the box refused or did not answer |
+| `fritz_watchdog_config_info`, `…_build_info`, `…_start_time_seconds` | settings, `source`, `python` | `source` is a hash of the scripts and changes with every update |
+
+With `METRICS_BOX: "1"` the watchdog also asks the box every `METRICS_BOX_INTERVAL` seconds, with the same user:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `fritz_box_up`, `fritz_box_login_refused`, `fritz_box_last_success_timestamp_seconds` | | State of these queries |
+| `fritz_box_query_failures_total` | `reason` | `auth`, `error`, `web` |
+| `fritz_box_wan_connected`, `fritz_box_wan_uptime_seconds` | | What the box says about its connection; `resets(…uptime…[1d])` counts reconnects |
+| `fritz_box_wan_receive_bytes_total`, `fritz_box_wan_transmit_bytes_total` | | Traffic, updated every second query (wraps at 4 GiB on older firmware) |
+
+LTE/5G boxes only (other models leave these out):
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `fritz_box_mobile_info` | `technology` | e.g. `LTE`, `5G-SA` |
+| `fritz_box_mobile_rsrp_dbm` | `carrier`, `antenna` | Signal power |
+| `fritz_box_mobile_sinr_db`, `fritz_box_mobile_rsrq_db` | `antenna` | Signal quality, from the web UI |
+| `fritz_box_mobile_cell_rsrp_dbm`, `…_rsrq_db`, `…_distance_meters`, `…_pci` | `cell` | The connected cell (`primary`, `secondary`); another physical cell id means another cell |
+| `fritz_box_mobile_carrier_info`, `fritz_box_mobile_carrier_bandwidth_hertz` | `carrier`, `band`, `duplex`, `antennas` | Bands in use, from the web UI |
+| `fritz_box_radio_page_up` | | `0` = SINR and RSRQ could not be read (missing right or new firmware) |
+
+Good to know:
+
+- The watchdog comes first. The metrics run in their own threads with their own connections. If the box is slow, refuses
+  the login or does not answer, only metrics are missing; checks, reconnects and the health check go on as usual.
+- At most 9 HTTP requests to the box per query, and one web session that is kept.
+- After a refused login the queries pause for 1 hour, then 2, 4, … up to 24 hours, because the box blocks all logins after
+  repeated failures. After fixing the password, restart the container.
+- SINR, RSRQ per antenna and bands come from undocumented pages of the web UI. A FRITZ!OS update can break them;
+  the other values use TR-064.
+- Not exported: password, external IP, SIM and device identifiers, cell ids.
 
 ## Command line
 
@@ -311,7 +382,7 @@ A safe way to simulate an outage: `PROBES=tcp:192.0.2.1:443 python app/fritz_wat
 python -m unittest discover -s tests -v
 ```
 
-The tests use a fake box, fake probes and a fake clock; they need no network.
+The tests use a fake box, fake probes and a fake clock; they need no network (the metrics tests use the loopback interface).
 `app/tr064.py` and `app/fritz_common.py` are a small, dependency-free TR-064 client (SOAP with digest auth).
 
 ## Troubleshooting
@@ -327,6 +398,9 @@ The tests use a fake box, fake probes and a fake clock; they need no network.
 - **`log_file_disabled`**: the container user cannot write to the host folder mounted at `/logs`. Docker applies
   only the uid and gid from `user:`, not the user's supplementary groups: if write access comes from a group,
   put that group's gid into `user: "UID:GID"`.
+- **`metrics_disabled`**: the port is in use, or `watchdog_metrics.py` is missing in `app/`. The watchdog itself runs on.
+- **`metrics_box_failed`**: `kind` says what failed: `auth` (see `box_auth_failed`), `error` (no or a strange answer),
+  `web` (only the web UI pages for SINR and bands).
 - **Checking read access inside the container**: the alpine `test -r` judges by the mode bits and ignores NFSv4 ACLs,
   so it can report a readable file as unreadable. Really open it instead:
   `docker exec <container> python -c "open('/app/.env').read()"`.

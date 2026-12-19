@@ -19,6 +19,7 @@ Usage
   --dry-run                         force DRY_RUN=1 for this run
 
 Logs go to stdout; with LOG_DIR set, the loop also writes a rotating LOG_DIR/fritz-watchdog.log.
+With METRICS_PORT set, the loop also serves Prometheus metrics (see watchdog_metrics.py).
 
 Exit codes: 0 online / ok, 1 outage detected, 2 configuration error, 3 box not reachable or login
 refused, 4 health check failed.
@@ -145,6 +146,9 @@ class Config:
     log_dir: str = ""
     log_max_bytes: int = 1_000_000
     log_backups: int = 5
+    metrics_port: int = 0
+    metrics_box: bool = False
+    metrics_box_interval: int = 60
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -173,7 +177,12 @@ class Config:
             log_dir=_env("LOG_DIR", ""),
             log_max_bytes=_int("LOG_MAX_BYTES", 1_000_000, 10_000),
             log_backups=_int("LOG_BACKUPS", 5, 1),
+            metrics_port=_int("METRICS_PORT", 0),
+            metrics_box=_bool("METRICS_BOX", False),
+            metrics_box_interval=_int("METRICS_BOX_INTERVAL", 60, 60),
         )
+        if cfg.metrics_port > 65535:
+            raise ConfigError(f"METRICS_PORT={cfg.metrics_port} is not a TCP port")
         if cfg.probe_min_ok > len(cfg.probes):
             raise ConfigError(f"PROBE_MIN_OK={cfg.probe_min_ok} is larger than the number of probes")
         return cfg
@@ -190,7 +199,7 @@ def log(event: str, level: str = "info", **fields) -> None:
     rec = {"ts": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "level": level, "event": event}
     rec.update(fields)
     line = json.dumps(rec, ensure_ascii=False, default=str)
-    print(line, flush=True)
+    print(line + "\n", end="", flush=True)  # one write, so lines of the metrics threads never mix with others
     if _file_log is not None:
         _file_log.info(line)
 
@@ -219,7 +228,7 @@ def setup_file_log(cfg: "Config") -> str | None:
 # ------------------------------------------------------------------------------ internet probes
 
 def run_probe(probe: str, timeout: float) -> tuple:
-    """Return (ok, detail). No ICMP, so the container needs no NET_RAW capability."""
+    """Return (ok, detail, seconds). No ICMP, so the container needs no NET_RAW capability."""
     start = time.monotonic()
     try:
         if probe.startswith("tcp:"):
@@ -234,18 +243,21 @@ def run_probe(probe: str, timeout: float) -> tuple:
             except urllib.error.HTTPError as e:  # any HTTP answer proves connectivity, 5xx aside
                 code = e.code
             if code >= 500:
-                return False, f"HTTP {code}"
-        return True, f"{(time.monotonic() - start) * 1000:.0f} ms"
+                return False, f"HTTP {code}", time.monotonic() - start
+        seconds = time.monotonic() - start
+        return True, f"{seconds * 1000:.0f} ms", seconds
     except Exception as e:  # noqa: BLE001 - every failure just means "probe failed"
-        return False, f"{type(e).__name__}: {e}"[:120]
+        return False, f"{type(e).__name__}: {e}"[:120], time.monotonic() - start
 
 
-def probe_all(cfg: Config) -> tuple:
-    """Run all probes in parallel. Returns (internet_ok, {probe: detail})."""
+def probe_all(cfg: Config, measured: dict | None = None) -> tuple:
+    """Run all probes in parallel. Returns (internet_ok, {probe: detail}); fills `measured` with {probe: (ok, seconds)}."""
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(cfg.probes)) as pool:
         results = dict(zip(cfg.probes, pool.map(lambda p: run_probe(p, cfg.probe_timeout), cfg.probes)))
-    ok_count = sum(1 for ok, _ in results.values() if ok)
-    return ok_count >= cfg.probe_min_ok, {p: ("ok " if ok else "FAIL ") + d for p, (ok, d) in results.items()}
+    if measured is not None:
+        measured.update({p: (ok, seconds) for p, (ok, _, seconds) in results.items()})
+    ok_count = sum(1 for ok, _, _ in results.values() if ok)
+    return ok_count >= cfg.probe_min_ok, {p: ("ok " if ok else "FAIL ") + d for p, (ok, d, _) in results.items()}
 
 
 # ------------------------------------------------------------------------------ the box (TR-064)
@@ -335,7 +347,8 @@ class Watchdog:
                  local_now=lambda: dt.datetime.now()):
         self.cfg = cfg
         self.box = box
-        self.probe = probe or (lambda: probe_all(cfg))
+        self.probe_results = {}    # {probe: (ok, seconds)} of the last check, for the metrics
+        self.probe = probe or (lambda: probe_all(cfg, self.probe_results))
         self.clock = clock
         self.sleep = sleep
         self.local_now = local_now
@@ -346,7 +359,10 @@ class Watchdog:
         self.reboots = []
         self.rounds = 0
         self.last_ok = None
+        self.last_check = None
         self.last_action = None
+        self.totals = {"checks_ok": 0, "checks_failed": 0, "outages": 0, "reconnect": 0, "connect": 0, "reboot": 0,
+                       "action_failures": 0}  # counters since the start, for the metrics
         self.state = "starting"
 
     # -- helpers
@@ -393,6 +409,8 @@ class Watchdog:
         """Run one check. Returns online | degraded | outage | box_auth_failed | box_unreachable."""
         self.rounds += 1
         ok, results = self.probe()
+        self.last_check = self.clock()
+        self.totals["checks_ok" if ok else "checks_failed"] += 1
         if ok:
             if self.fail_streak or self.attempts:
                 log("recovered", failed_rounds=self.fail_streak, attempts=self.attempts, probes=results)
@@ -405,6 +423,8 @@ class Watchdog:
 
         self.fail_streak += 1
         needed = fail_rounds or self.cfg.fail_rounds
+        if self.fail_streak == needed:
+            self.totals["outages"] += 1
         if self.fail_streak < needed:
             log("probes_failed", "warning", round=self.fail_streak, of=needed, probes=results)
             self.state = "degraded"
@@ -463,12 +483,14 @@ class Watchdog:
             log("action", call=f"{service}.{action}")
             return True
         except BoxError as e:
+            self.totals["action_failures"] += 1
             log("action_failed", "error", call=f"{service}.{action}", reason=str(e))
             return False
 
     def _reconnect(self, service: str, mode: str) -> None:
         now = self.clock()
         self.reconnects.append(now)
+        self.totals[mode] += 1
         self.attempts += 1
         self.hold_until = now + self.cfg.recovery_wait
         self.last_action = {"ts": now, "action": mode, "dry_run": self.cfg.dry_run}
@@ -492,6 +514,7 @@ class Watchdog:
     def _reboot(self) -> None:
         now = self.clock()
         self.reboots.append(now)
+        self.totals["reboot"] += 1
         self.attempts = 0
         self.hold_until = now + self.cfg.reboot_wait
         self.last_action = {"ts": now, "action": "reboot", "dry_run": self.cfg.dry_run}
@@ -531,6 +554,17 @@ def redacted_config(cfg: Config) -> dict:
     data["fritz_password"] = "set" if fc.setting("FRITZ_PASSWORD") else "MISSING"
     data["fritz_tls"] = fc.use_tls()
     return data
+
+
+def start_metrics(cfg: Config, wd: Watchdog) -> None:
+    """Optional extra: no error in here may keep the watchdog from running."""
+    if not cfg.metrics_port:
+        return
+    try:
+        import watchdog_metrics  # here, so that the watchdog also runs without this file
+        watchdog_metrics.start(cfg, wd, sys.modules[__name__])
+    except Exception as e:  # noqa: BLE001
+        log("metrics_disabled", "error", reason=f"{type(e).__name__}: {e}")
 
 
 def health(cfg: Config) -> int:
@@ -590,6 +624,7 @@ def main(argv: list) -> int:
     problem = setup_file_log(cfg)
     if problem:
         log("log_file_disabled", "warning", reason=problem)
+    start_metrics(cfg, wd)
     try:
         wd.run()
     except KeyboardInterrupt:
