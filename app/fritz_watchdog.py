@@ -267,10 +267,17 @@ class BoxError(Exception):
 
 
 class BoxAuthError(BoxError):
-    """The box answered but refused the login or the action (wrong credentials, missing right, auth lockout)."""
+    """The box answered but refused the login or the action (wrong credentials, missing right, auth lockout).
+    `refused` is True when the credentials themselves were rejected (HTTP 401/403)."""
+
+    def __init__(self, message: str, refused: bool = False):
+        super().__init__(message)
+        self.refused = refused
 
 
 AUTH_HTTP_CODES = (401, 403, 503)  # 503 = too many failed logins, the box blocks for a while
+REFUSED_HTTP_CODES = (401, 403)    # the credentials were rejected: retrying with them only feeds the lockout
+AUTH_PAUSE = 600                   # seconds without box queries after a refused login (restart = new try)
 AUTH_UPNP_CODES = (606,)           # 606 = action not authorized for this user
 AUTH_HINT = "the box refused the login: check FRITZ_USER/FRITZ_PASSWORD and the user's rights"
 
@@ -292,8 +299,10 @@ class FritzBox:
         except SystemExit:  # fc.die(): unknown service on this model/firmware
             raise BoxError(f"service {service} not available") from None
         except urllib.error.HTTPError as e:
-            cls = BoxAuthError if e.code in AUTH_HTTP_CODES else BoxError
-            raise cls(f"{service}.{action}: HTTP {e.code} {e.reason}") from None
+            text = f"{service}.{action}: HTTP {e.code} {e.reason}"
+            if e.code in AUTH_HTTP_CODES:
+                raise BoxAuthError(text, refused=e.code in REFUSED_HTTP_CODES) from None
+            raise BoxError(text) from None
         except (urllib.error.URLError, OSError, ET.ParseError) as e:
             raise BoxError(f"{service}.{action}: {getattr(e, 'reason', e)}") from None
         if res.get("error"):
@@ -355,6 +364,7 @@ class Watchdog:
         self.fail_streak = 0
         self.attempts = 0          # reconnects since the internet was last OK (or since the last reboot)
         self.hold_until = 0.0      # no new action before this time (recovery/reboot wait)
+        self.auth_pause_until = 0.0  # no box query before this time (after a refused login)
         self.reconnects = []       # timestamps, rolling 24 h
         self.reboots = []
         self.rounds = 0
@@ -404,6 +414,10 @@ class Watchdog:
         except OSError:
             pass
 
+    def _note_refusal(self, e: BoxAuthError) -> None:
+        if e.refused:
+            self.auth_pause_until = self.clock() + AUTH_PAUSE
+
     # -- one round
     def round(self, fail_rounds: int | None = None) -> str:
         """Run one check. Returns online | degraded | outage | box_auth_failed | box_unreachable."""
@@ -430,9 +444,15 @@ class Watchdog:
             self.state = "degraded"
             return self.state
 
+        if self.clock() < self.auth_pause_until:
+            log("box_auth_failed", "error", reason="login refused earlier", probes=results,
+                note=f"{AUTH_HINT}; no query for {int(self.auth_pause_until - self.clock())} s more")
+            self.state = "box_auth_failed"
+            return self.state
         try:
             box = self.box.status()
         except BoxAuthError as e:
+            self._note_refusal(e)
             log("box_auth_failed", "error", reason=str(e), probes=results, note=AUTH_HINT + "; no action")
             self.state = "box_auth_failed"
             return self.state
@@ -527,6 +547,7 @@ class Watchdog:
         try:
             log("box_ok", box=self.box.status())
         except BoxAuthError as e:
+            self._note_refusal(e)
             log("box_auth_failed", "error", reason=str(e), note=AUTH_HINT)
         except BoxError as e:
             log("box_unreachable", "warning", reason=str(e), note="asked again when an outage is detected")

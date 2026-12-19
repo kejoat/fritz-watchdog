@@ -234,24 +234,8 @@ def parse_carriers(page: str) -> list:
 
 # ------------------------------------------------------------------------------ the box
 
-class _OneTryDigest(urllib.request.HTTPDigestAuthHandler):
-    """The standard handler repeats a refused login several times; every one counts towards the box's lockout."""
-
-    def http_error_401(self, req, fp, code, msg, headers):
-        if req.has_header("Authorization"):
-            return None  # refused: the opener raises HTTPError 401
-        return super().http_error_401(req, fp, code, msg, headers)
-
-
 class _Client(Tr064):
-    """TR-064 client with one login attempt per call and without the service descriptions (saves requests)."""
-
-    def __init__(self):
-        super().__init__()
-        manager = urllib.request.HTTPPasswordMgrWithDefaultRealm()
-        manager.add_password(None, self.base, self.user, self.password)
-        self.opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=fc.ssl_context()),
-                                                  _OneTryDigest(manager))
+    """TR-064 client without the service descriptions (saves requests)."""
 
     def scpd(self, svc: dict) -> dict:
         return {"actions": {}, "types": {}}
